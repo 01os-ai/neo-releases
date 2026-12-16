@@ -61,7 +61,17 @@ jobs:
           node-version: '22'
           architecture: x64
           package-manager-cache: false
-      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
+      - name: Select the latest installed .NET 10 SDK
+        id: sdk
+        shell: pwsh
+        run: |
+          '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' |
+            Set-Content global.json -Encoding utf8NoBOM
+          if (dotnet --list-sdks | Where-Object { $_ -match '^10[.]0[.][0-9]+ ' }) {
+            'available=true' >> $env:GITHUB_OUTPUT
+          }
+      - if: steps.sdk.outputs.available != 'true'
+        uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
         with:
           dotnet-version: '10.0.x'
 
@@ -117,6 +127,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
+          dotnet --version
           $buildLog = Join-Path $env:RUNNER_TEMP 'build.log'
           & pwsh -NoProfile -File source/windows/build.ps1 -Configuration Release *> $buildLog
           if ($LASTEXITCODE -ne 0) {
