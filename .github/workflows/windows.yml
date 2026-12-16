@@ -11,8 +11,13 @@ on:
         description: 'Full approved source commit SHA matching the release tag'
         required: true
         type: string
+      draft:
+        description: 'Prepare an unpublished Store candidate from the Windows candidate tag'
+        type: boolean
+        required: true
+        default: true
       confirm:
-        description: 'Type RELEASE WINDOWS to build, sign and publish'
+        description: 'Type RELEASE WINDOWS to build the selected Windows release'
         required: true
         type: string
 
@@ -38,6 +43,7 @@ jobs:
     env:
       RELEASE_CONFIRMATION: ${{ inputs.confirm }}
       WINDOWS_VERSION: ${{ inputs.version }}
+      STORE_DRAFT: ${{ inputs.draft }}
       SOURCE_REVISION: ${{ inputs.revision }}
     steps:
       - name: Validate explicit release request
@@ -84,7 +90,11 @@ jobs:
             git config core.longpaths true *> $null
             git remote add origin "https://github.com/$env:SOURCE_REPO.git" *> $null
             git sparse-checkout set --cone windows harness/neo-daemon harness/pi-neo neoagent/server/static/neo assets/ideas *> $null
-            git fetch -q '--depth=1' '--filter=blob:none' origin "refs/tags/v$env:WINDOWS_VERSION" *> $null
+            $tag = "v$env:WINDOWS_VERSION"
+            if ($env:STORE_DRAFT -eq 'true') {
+              $tag = "windows-rc-v$env:WINDOWS_VERSION-$env:SOURCE_REVISION"
+            }
+            git fetch -q '--depth=1' '--filter=blob:none' origin "refs/tags/$tag" *> $null
             if ((git rev-parse 'FETCH_HEAD^{commit}') -cne $env:SOURCE_REVISION) { throw 'Tag mismatch.' }
             git checkout -q --detach $env:SOURCE_REVISION *> $null
             if ((git rev-parse HEAD) -cne $env:SOURCE_REVISION) { throw 'Revision mismatch.' }
@@ -109,34 +119,47 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $buildLog = Join-Path $env:RUNNER_TEMP 'build.log'
           & pwsh -NoProfile -File source/windows/build.ps1 -Configuration Release *> $buildLog
-          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed. Reproduce on the development machine.' }
+          if ($LASTEXITCODE -ne 0) {
+            # Only error codes and script line numbers may enter public logs.
+            $log = Get-Content -LiteralPath $buildLog -Raw
+            [regex]::Matches($log, '(?i)\b(?:MSB|APPX|CS|NU|NETSDK|TS|WMC|PRI|DEP)\d{3,6}\b|0x[0-9a-f]{8}|\.ps1:\d+') |
+              ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 12
+            throw 'Windows build failed. Reproduce on the development machine.'
+          }
 
-      - name: Sign and verify
+      - name: Package unsigned Store MSIX
         shell: pwsh
         env:
-          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
-          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+          WINDOWS_STORE_IDENTITY_NAME: ${{ secrets.WINDOWS_STORE_IDENTITY_NAME }}
+          WINDOWS_STORE_PUBLISHER: ${{ secrets.WINDOWS_STORE_PUBLISHER }}
+          WINDOWS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.WINDOWS_STORE_PUBLISHER_DISPLAY_NAME }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $signLog = Join-Path $env:RUNNER_TEMP 'sign.log'
-          & pwsh -NoProfile -File source/windows/release/sign.ps1 *> $signLog
-          if ($LASTEXITCODE -ne 0) { throw 'Windows signing or verification failed.' }
+          $packLog = Join-Path $env:RUNNER_TEMP 'pack-msix.log'
+          & pwsh -NoProfile -File source/windows/release/pack-msix.ps1 *> $packLog
+          if ($LASTEXITCODE -ne 0) {
+            # Only error codes and script line numbers may enter public logs.
+            $log = Get-Content -LiteralPath $packLog -Raw
+            [regex]::Matches($log, '(?i)\b(?:MSB|APPX|CS|NU|NETSDK|TS|WMC|PRI|DEP)\d{3,6}\b|0x[0-9a-f]{8}|\.ps1:\d+') |
+              ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 12
+            throw 'Windows MSIX packaging or verification failed.'
+          }
 
-      - name: Publish only the Windows ZIP and its checksum
+      - name: Publish only the Windows MSIX and its checksum
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $base = "neoAgent-Desktop-$env:WINDOWS_VERSION-win-x64.zip"
-          $zip = "source/build/windows/$base"
-          $shaFile = "$zip.sha256"
-          if (!(Test-Path -LiteralPath $zip -PathType Leaf) -or !(Test-Path -LiteralPath $shaFile -PathType Leaf)) {
+          $base = "neoAgent-Desktop-$env:WINDOWS_VERSION-win-x64.msix"
+          $msix = "source/build/windows/$base"
+          $shaFile = "$msix.sha256"
+          if (!(Test-Path -LiteralPath $msix -PathType Leaf) -or !(Test-Path -LiteralPath $shaFile -PathType Leaf)) {
             throw 'Missing release artifacts.'
           }
-          $expectedHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = (Get-FileHash -LiteralPath $msix -Algorithm SHA256).Hash.ToLowerInvariant()
           $actualSha = (Get-Content -LiteralPath $shaFile -Raw -Encoding ascii).Trim()
           if ($actualSha -cne "$expectedHash  $base") {
             throw 'Checksum mismatch.'
@@ -145,7 +168,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             throw 'Windows release tag already exists.'
           }
-          gh release create "windows-v$env:WINDOWS_VERSION" $zip $shaFile --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA '--latest=false' --title "Neo $env:WINDOWS_VERSION for Windows" --notes "Windows x64. Extract the ZIP and open Neo.exe. 解压后打开 Neo.exe。"
+          $options = @('--latest=false')
+          if ($env:STORE_DRAFT -eq 'true') { $options = @('--draft') }
+          gh release create "windows-v$env:WINDOWS_VERSION" @options $msix $shaFile --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Neo $env:WINDOWS_VERSION for Windows" --notes "Windows x64 unsigned MSIX for Microsoft Store submission (re-signed by Microsoft Store). 用于上传 Microsoft Store 的 Windows x64 未签名 MSIX 安装包（由微软商店自动重签）。"
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed.' }
 
       - name: Scrub private source and temporary logs
@@ -155,5 +180,5 @@ jobs:
           $ErrorActionPreference = 'SilentlyContinue'
           Remove-Item -LiteralPath 'source' -Recurse -Force
           Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.log') -Force
-          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'sign.log') -Force
-          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'neo-win-*.pfx' -File | Remove-Item -Force
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'pack-msix.log') -Force
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'neo-msix-map-*.txt' -File | Remove-Item -Force
