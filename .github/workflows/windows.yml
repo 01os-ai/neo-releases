@@ -1,0 +1,159 @@
+# Install only in 01os-ai/neo-releases under .github/workflows/windows.yml.
+name: Release Neo for Windows
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Windows release version (X.Y.Z)'
+        required: true
+        type: string
+      revision:
+        description: 'Full approved source commit SHA matching the release tag'
+        required: true
+        type: string
+      confirm:
+        description: 'Type RELEASE WINDOWS to build, sign and publish'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.repository == '01os-ai/neo-releases' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == 1 &&
+      inputs.confirm == 'RELEASE WINDOWS'
+    runs-on: windows-2025
+    environment: windows-release
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    env:
+      RELEASE_CONFIRMATION: ${{ inputs.confirm }}
+      WINDOWS_VERSION: ${{ inputs.version }}
+      SOURCE_REVISION: ${{ inputs.revision }}
+    steps:
+      - name: Validate explicit release request
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WINDOWS_VERSION -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+\z' -or
+              $env:SOURCE_REVISION -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $env:RELEASE_CONFIRMATION -cne 'RELEASE WINDOWS') {
+            throw 'Invalid release request.'
+          }
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+          architecture: x64
+          package-manager-cache: false
+      - uses: actions/setup-dotnet@d4c94342e560b34958eacfc5d055d21461ed1c5d # v5.0.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify source tag and fetch only desktop inputs
+        shell: pwsh
+        env:
+          SOURCE_REPO: ${{ secrets.NEO_SOURCE_REPO }}
+          SOURCE_TOKEN: ${{ secrets.NEO_SOURCE_READ }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:SOURCE_TOKEN -or $env:SOURCE_REPO -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z' -or
+              $env:SOURCE_REPO -like '*..*') {
+            throw 'Source access is missing.'
+          }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:SOURCE_TOKEN"))
+          Write-Output "::add-mask::$auth"
+          $env:GIT_CONFIG_COUNT = '1'
+          $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraheader'
+          $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $auth"
+          $entered = $false
+          try {
+            git init -q source *> $null
+            Push-Location source
+            $entered = $true
+            git config core.longpaths true *> $null
+            git remote add origin "https://github.com/$env:SOURCE_REPO.git" *> $null
+            git sparse-checkout set --cone windows harness/neo-daemon harness/pi-neo neoagent/server/static/neo assets/ideas *> $null
+            git fetch -q '--depth=1' '--filter=blob:none' origin "refs/tags/v$env:WINDOWS_VERSION" *> $null
+            if ((git rev-parse 'FETCH_HEAD^{commit}') -cne $env:SOURCE_REVISION) { throw 'Tag mismatch.' }
+            git checkout -q --detach $env:SOURCE_REVISION *> $null
+            if ((git rev-parse HEAD) -cne $env:SOURCE_REVISION) { throw 'Revision mismatch.' }
+            Pop-Location
+            $entered = $false
+            Remove-Item -LiteralPath (Join-Path 'source' '.git') -Recurse -Force
+          } catch {
+            throw 'Could not verify the approved release source.'
+          } finally {
+            if ($entered) { Pop-Location }
+            Remove-Item Env:GIT_CONFIG_COUNT -ErrorAction SilentlyContinue
+            Remove-Item Env:GIT_CONFIG_KEY_0 -ErrorAction SilentlyContinue
+            Remove-Item Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+          }
+
+      - name: Build x64 without publishing source logs
+        shell: pwsh
+        env:
+          NEOAGENT_FIREBASE_API_KEY: ${{ secrets.NEO_FIREBASE_CLIENT_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $buildLog = Join-Path $env:RUNNER_TEMP 'build.log'
+          & pwsh -NoProfile -File source/windows/build.ps1 -Configuration Release *> $buildLog
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed. Reproduce on the development machine.' }
+
+      - name: Sign and verify
+        shell: pwsh
+        env:
+          WINDOWS_PFX_BASE64: ${{ secrets.WINDOWS_PFX_BASE64 }}
+          WINDOWS_PFX_PASSWORD: ${{ secrets.WINDOWS_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $signLog = Join-Path $env:RUNNER_TEMP 'sign.log'
+          & pwsh -NoProfile -File source/windows/release/sign.ps1 *> $signLog
+          if ($LASTEXITCODE -ne 0) { throw 'Windows signing or verification failed.' }
+
+      - name: Publish only the Windows ZIP and its checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $base = "neoAgent-Desktop-$env:WINDOWS_VERSION-win-x64.zip"
+          $zip = "source/build/windows/$base"
+          $shaFile = "$zip.sha256"
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf) -or !(Test-Path -LiteralPath $shaFile -PathType Leaf)) {
+            throw 'Missing release artifacts.'
+          }
+          $expectedHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $actualSha = (Get-Content -LiteralPath $shaFile -Raw -Encoding ascii).Trim()
+          if ($actualSha -cne "$expectedHash  $base") {
+            throw 'Checksum mismatch.'
+          }
+          gh release view "windows-v$env:WINDOWS_VERSION" --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            throw 'Windows release tag already exists.'
+          }
+          gh release create "windows-v$env:WINDOWS_VERSION" $zip $shaFile --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA '--latest=false' --title "Neo $env:WINDOWS_VERSION for Windows" --notes "Windows x64. Extract the ZIP and open Neo.exe. 解压后打开 Neo.exe。"
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed.' }
+
+      - name: Scrub private source and temporary logs
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'SilentlyContinue'
+          Remove-Item -LiteralPath 'source' -Recurse -Force
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'build.log') -Force
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'sign.log') -Force
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'neo-win-*.pfx' -File | Remove-Item -Force
