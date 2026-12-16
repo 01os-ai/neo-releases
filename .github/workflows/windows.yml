@@ -131,9 +131,9 @@ jobs:
           $buildLog = Join-Path $env:RUNNER_TEMP 'build.log'
           & pwsh -NoProfile -File source/windows/build.ps1 -Configuration Release *> $buildLog
           if ($LASTEXITCODE -ne 0) {
-            # Only error codes and script line numbers may enter public logs.
+            # Only diagnostic codes, known categories and line numbers may enter public logs.
             $log = Get-Content -LiteralPath $buildLog -Raw
-            [regex]::Matches($log, '(?i)\b(?:MSB|APPX|CS|NU|NETSDK|TS|WMC|PRI|DEP)\d{3,6}\b|0x[0-9a-f]{8}|\.ps1:\d+') |
+            [regex]::Matches($log, '(?i)\b(?:MSB|APPX|CS|NU|NETSDK|TS|WMC|PRI|DEP)\d{3,6}\b|0x[0-9a-f]{8}|\.ps1:\d+|\.(?:targets|props|xaml|csproj|cs)\(\d+,\d+\)|\b(?:SourceRoot|DeterministicSourcePaths|XamlCompiler|AppxManifest|MakePri|MakeAppx|WindowsAppSDKSelfContained|WindowsPackageType|Win32Exception|UnauthorizedAccessException|FileNotFoundException|duplicate|unsupported|incompatible|timeout|failed to download|schema validation|manifest validation|invalid character|access denied|not found|not supported|not installed|not compatible|could not load|architecture|RuntimeIdentifier|NETCoreApp|PlatformTarget|SelfContained|Microsoft.WindowsAppSDK|MSIX|certificate|node-gyp|ENOENT|ERESOLVE)\b') |
               ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 12
             throw 'Windows build failed. Reproduce on the development machine.'
           }
@@ -150,9 +150,9 @@ jobs:
           $packLog = Join-Path $env:RUNNER_TEMP 'pack-msix.log'
           & pwsh -NoProfile -File source/windows/release/pack-msix.ps1 *> $packLog
           if ($LASTEXITCODE -ne 0) {
-            # Only error codes and script line numbers may enter public logs.
+            # Only diagnostic codes, known categories and line numbers may enter public logs.
             $log = Get-Content -LiteralPath $packLog -Raw
-            [regex]::Matches($log, '(?i)\b(?:MSB|APPX|CS|NU|NETSDK|TS|WMC|PRI|DEP)\d{3,6}\b|0x[0-9a-f]{8}|\.ps1:\d+') |
+            [regex]::Matches($log, '(?i)\b(?:MSB|APPX|CS|NU|NETSDK|TS|WMC|PRI|DEP)\d{3,6}\b|0x[0-9a-f]{8}|\.ps1:\d+|\.(?:targets|props|xaml|csproj|cs)\(\d+,\d+\)|\b(?:SourceRoot|DeterministicSourcePaths|XamlCompiler|AppxManifest|MakePri|MakeAppx|WindowsAppSDKSelfContained|WindowsPackageType|Win32Exception|UnauthorizedAccessException|FileNotFoundException|duplicate|unsupported|incompatible|timeout|failed to download|schema validation|manifest validation|invalid character|access denied|not found|not supported|not installed|not compatible|could not load|architecture|RuntimeIdentifier|NETCoreApp|PlatformTarget|SelfContained|Microsoft.WindowsAppSDK|MSIX|certificate|node-gyp|ENOENT|ERESOLVE)\b') |
               ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 12
             throw 'Windows MSIX packaging or verification failed.'
           }
