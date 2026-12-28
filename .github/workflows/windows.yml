@@ -99,7 +99,7 @@ jobs:
             $entered = $true
             git config core.longpaths true *> $null
             git remote add origin "https://github.com/$env:SOURCE_REPO.git" *> $null
-            git sparse-checkout set --cone windows harness/neo-daemon harness/pi-neo neoagent/server/static/neo assets/ideas *> $null
+            git sparse-checkout set --cone windows harness/neo-daemon harness/pi-neo neoagent/server/static/neo assets/ideas assets/face assets/handbook *> $null
             $tag = "v$env:WINDOWS_VERSION"
             if ($env:STORE_DRAFT -eq 'true') {
               $tag = "windows-rc-v$env:WINDOWS_VERSION-$env:SOURCE_REVISION"
